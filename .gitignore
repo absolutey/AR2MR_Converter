@@ -1,0 +1,53 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Runtime folders
+temp/
+outputs/
+output/
+logs/
+uploads/*
+!uploads/.gitkeep
+
+# Audio / video outputs
+*.wav
+*.mp3
+*.mp4
+*.m4a
+*.flac
+*.ogg
+*.aac
+
+# Local config files
+.env
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*.sqlite
+*.db
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Backups / archives
+*.bak
+*.BAK*
+*BAK_*
+backup_runtime_fix_*/
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
