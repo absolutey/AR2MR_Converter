@@ -1,87 +1,124 @@
-import shutil
+import json
+import os
+import signal
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 
-def run_demucs(input_file: Path, output_dir: Path, quality_mode: str = "high"):
-    """
-    Demucs를 실행해 vocals / no_vocals를 분리한다.
+QUALITY = {
+    "fast": ("htdemucs", 0),
+    "normal": ("htdemucs", 1),
+    "high": ("htdemucs_ft", 5),
+}
 
-    quality_mode:
-    - fast   : htdemucs, shifts 0
-    - normal : htdemucs, shifts 1
-    - high   : htdemucs_ft, shifts 5
 
-    안정성 기준:
-    - python -m demucs 방식 대신 venv의 demucs CLI를 직접 실행한다.
-    - CPU-only 환경 기준으로 --device cpu를 명시한다.
-    """
+class DemucsCancelled(RuntimeError):
+    pass
 
-    input_file = Path(input_file).expanduser().resolve()
-    output_dir = Path(output_dir).expanduser().resolve()
 
-    if not input_file.exists():
-        return 2, f"입력 파일이 존재하지 않습니다: {input_file}"
+class DemucsProcessRunner:
+    """Owns exactly one CPU-only Demucs child process for one conversion job."""
 
-    demucs_bin = shutil.which("demucs")
+    def __init__(self):
+        self._process = None
+        self._lock = threading.Lock()
+        self._cancel_requested = threading.Event()
 
-    if demucs_bin is None:
-        return 127, (
-            "demucs 실행파일을 찾지 못했습니다.\n"
-            "아래 명령으로 가상환경을 활성화한 뒤 다시 실행하세요.\n\n"
-            "cd ~/AR2MR_Converter\n"
-            "source venv/bin/activate\n"
-            "python3 main.py\n"
-        )
+    @property
+    def process(self):
+        with self._lock:
+            return self._process
 
-    model_name = "htdemucs"
-    shifts = "1"
-
-    if quality_mode == "high":
-        model_name = "htdemucs_ft"
-        shifts = "5"
-    elif quality_mode == "normal":
-        model_name = "htdemucs"
-        shifts = "1"
-    elif quality_mode == "fast":
-        model_name = "htdemucs"
-        shifts = "0"
-
-    cmd = [
-        demucs_bin,
-        "-n",
-        model_name,
-        "--two-stems=vocals",
-        "--shifts",
-        shifts,
-        "--device",
-        "cpu",
-        "-o",
-        str(output_dir),
-        str(input_file),
-    ]
-
-    try:
-        process = subprocess.run(
+    def run(self, input_file: Path, output_dir: Path, quality_mode: str, event_callback):
+        model, shifts = QUALITY.get(quality_mode, QUALITY["high"])
+        helper = Path(__file__).with_name("demucs_api_runner.py")
+        cmd = [
+            sys.executable,
+            "-u",
+            str(helper),
+            "--input",
+            str(input_file),
+            "--output",
+            str(output_dir),
+            "--model",
+            model,
+            "--shifts",
+            str(shifts),
+            "--device",
+            "cpu",
+        ]
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["PYTHONUNBUFFERED"] = "1"
+        process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            check=False,
+            bufsize=1,
+            start_new_session=True,
+            env=env,
         )
-    except KeyboardInterrupt:
-        return 130, "사용자 Ctrl+C 입력으로 Demucs 실행이 중단되었습니다."
-    except Exception as e:
-        return 1, f"Demucs 실행 중 예외 발생: {type(e).__name__}: {e}"
+        with self._lock:
+            self._process = process
 
-    full_log = "\n".join(
-        [
-            "==== Demucs command ====",
-            " ".join(cmd),
-            "",
-            "==== Demucs output ====",
-            process.stdout,
-        ]
-    )
+        raw_output = []
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                line = line.rstrip("\n")
+                raw_output.append(line)
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    event_callback({"type": "output", "message": line})
+                else:
+                    event_callback(event)
+                if self._cancel_requested.is_set() and process.poll() is None:
+                    self._stop_process(process)
+            returncode = process.wait()
+            if self._cancel_requested.is_set():
+                raise DemucsCancelled("사용자가 현재 변환을 취소했습니다.")
+            if returncode != 0:
+                raise RuntimeError("Demucs 프로세스가 비정상 종료되었습니다.\n" + "\n".join(raw_output[-100:]))
+            return shifts
+        finally:
+            if process.poll() is None:
+                self._stop_process(process)
+            with self._lock:
+                self._process = None
 
-    return process.returncode, full_log
+    def cancel(self):
+        self._cancel_requested.set()
+        process = self.process
+        if process is not None and process.poll() is None:
+            self._stop_process(process)
+
+    @staticmethod
+    def _stop_process(process, timeout=5.0):
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+        deadline = time.monotonic() + timeout
+        while process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        group_alive = process.poll() is None
+        if not group_alive:
+            try:
+                os.killpg(process.pid, 0)
+                group_alive = True
+            except (ProcessLookupError, PermissionError):
+                pass
+        if group_alive:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass

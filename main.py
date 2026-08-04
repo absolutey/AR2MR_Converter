@@ -1,9 +1,10 @@
 import signal
 import sys
 
-from PyQt5.QtCore import QTimer
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtCore import QLockFile, QTimer
+from PyQt5.QtWidgets import QApplication, QMessageBox
 
+from core.paths import TEMP_DIR, ensure_dirs
 from gui.main_window import MainWindow
 from gui.style import APP_STYLE
 
@@ -12,7 +13,15 @@ def main():
     app = QApplication(sys.argv)
     app.setStyleSheet(APP_STYLE)
 
+    ensure_dirs()
+    instance_lock = QLockFile(str(TEMP_DIR / "ar2mr_converter.lock"))
+    instance_lock.setStaleLockTime(0)
+    if not instance_lock.tryLock(100):
+        QMessageBox.warning(None, "이미 실행 중", "AR2MR Converter가 이미 실행 중입니다.")
+        return 1
+
     window = MainWindow()
+    window.instance_lock = instance_lock
     window.show()
 
     def handle_sigint(signum, frame):
