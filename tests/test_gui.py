@@ -1,16 +1,18 @@
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5.QtCore import QEventLoop, QTimer, Qt
+from PyQt5.QtCore import QEventLoop, QMimeData, QPointF, QTimer, Qt, QUrl
+from PyQt5.QtGui import QDropEvent
 from PyQt5.QtTest import QSignalSpy
 from PyQt5.QtWidgets import QApplication
 
 from gui.main_window import MainWindow
-from core.job import ConversionJob
+from core.job import ConversionJob, JobState
 from worker.convert_worker import ConvertWorker, SequentialJobManager
 
 
@@ -37,6 +39,44 @@ class QueueGuiTests(unittest.TestCase):
         self.window.move_up()
         paths = [self.window.job_list.item(i).data(Qt.UserRole) for i in range(3)]
         self.assertEqual([Path(path).name for path in paths], ["하나.mp3", "셋.mp3", "둘.mp3"])
+        self.assertTrue(self.window.job_list.item(0).text().startswith("1. [QUEUED]"))
+        self.assertTrue(self.window.job_list.item(2).text().startswith("3. [QUEUED]"))
+
+    def test_all_supported_formats_are_added_numbered_and_duplicates_are_silent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            supported = [root / f"audio{suffix}" for suffix in (".mp3", ".wav", ".flac", ".m4a")]
+            for path in supported:
+                path.touch()
+            invalid = root / "notes.txt"; invalid.touch()
+            folder = root / "folder"; folder.mkdir()
+            self.window.add_files([*supported, supported[0], invalid, folder])
+        self.assertEqual(self.window.job_list.count(), 4)
+        self.assertEqual(
+            [self.window.job_list.item(i).text() for i in range(4)],
+            [f"{i + 1}. [QUEUED] {path.name}" for i, path in enumerate(supported)],
+        )
+        log = self.window.log_box.toPlainText()
+        self.assertIn("지원하지 않는 파일 또는 폴더 2개를 제외했습니다.", log)
+        self.assertNotIn("중복", log)
+
+    def test_normal_quality_is_default(self):
+        self.assertTrue(self.window.normal_radio.isChecked())
+        self.assertEqual(self.window.get_quality_mode(), "normal")
+
+    def test_external_file_drop_adds_audio_without_dialog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            audio = Path(directory) / "드롭 음원.mp3"
+            audio.touch()
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(str(audio))])
+            event = QDropEvent(
+                QPointF(10, 10), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier,
+            )
+            self.window.job_list.dropEvent(event)
+            self.assertEqual(self.window.job_list.count(), 1)
+            self.assertEqual(self.window.job_list.item(0).data(Qt.UserRole), str(audio.resolve()))
+            self.assertEqual(self.window.job_list.item(0).text(), "1. [QUEUED] 드롭 음원.mp3")
 
     def test_smoothing_never_exceeds_callback_target(self):
         self.window.progress_bar.setValue(10)
@@ -62,6 +102,31 @@ class QueueGuiTests(unittest.TestCase):
             self.assertEqual(job.target_progress, 100)
             manager.complete_success_display()
             advance.assert_called_once_with()
+
+    def test_manager_counts_cleanup_warning_separately(self):
+        manager = SequentialJobManager()
+        job = ConversionJob("/tmp/경고.mp3", 1, 1)
+        job.state = JobState.COMPLETED_WITH_WARNING.value
+        manager._succeeded(job, {"mr_path": Path("/tmp/경고_MR.mp3")})
+        self.assertEqual(manager.results["success"], [])
+        self.assertEqual(manager.results["warning"], [job])
+
+
+    def test_worker_finished_clears_stale_reference(self):
+        manager = SequentialJobManager()
+        worker = MagicMock()
+        manager.worker = worker
+        manager._worker_finished(worker)
+        self.assertIsNone(manager.worker)
+        worker.deleteLater.assert_called_once_with()
+
+    def test_shutdown_tolerates_already_deleted_worker(self):
+        manager = SequentialJobManager()
+        worker = MagicMock()
+        worker.isRunning.side_effect = RuntimeError("wrapped C/C++ object deleted")
+        manager.worker = worker
+        self.assertTrue(manager.shutdown())
+        self.assertIsNone(manager.worker)
 
     def test_structured_progress_is_emitted_by_worker(self):
         job = ConversionJob("/tmp/worker.mp3", 1, 1)

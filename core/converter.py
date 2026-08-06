@@ -1,8 +1,12 @@
+import errno
 import json
 import os
 import shutil
+import signal
 import subprocess
 import threading
+import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -20,21 +24,56 @@ class OutputVerificationError(ConversionError):
     pass
 
 
+STAGE_JOB_STATE = {
+    ConversionStage.INPUT_VALIDATE: JobState.PREPARING,
+    ConversionStage.MEDIA_PROBE: JobState.PREPARING,
+    ConversionStage.MODEL_LOAD: JobState.LOADING_MODEL,
+    ConversionStage.AUDIO_PREPARE: JobState.SEPARATING,
+    ConversionStage.VOCAL_INFERENCE: JobState.SEPARATING,
+    ConversionStage.MR_RECONSTRUCT: JobState.POSTPROCESSING,
+    ConversionStage.TEMP_WAV_WRITE: JobState.POSTPROCESSING,
+    ConversionStage.MP3_ENCODE: JobState.SAVING,
+    ConversionStage.OUTPUT_VERIFY: JobState.SAVING,
+    ConversionStage.OUTPUT_PUBLISH: JobState.SAVING,
+    ConversionStage.CLEANUP: JobState.CLEANING,
+}
+
+
 def find_stem(search_root: Path, name: str):
     candidates = list(search_root.rglob(name))
     return candidates[0] if candidates else None
 
 
+def _numbered_output_path(stem: str, base_suffix: str, counter: int):
+    number = "" if counter == 1 else f"_{counter}"
+    return OUTPUT_DIR / f"{stem}{base_suffix}{number}.mp3"
+
+
+def available_output_paths(stem: str, save_vocals=False):
+    """Allocate one shared suffix number for all outputs from the same job."""
+    counter = 1
+    while True:
+        mr_path = _numbered_output_path(stem, "_MR", counter)
+        vocals_path = _numbered_output_path(stem, "_VOCALS", counter) if save_vocals else None
+        candidates = [mr_path] + ([vocals_path] if vocals_path is not None else [])
+        if all(not path.exists() for path in candidates):
+            return mr_path, vocals_path
+        counter += 1
+
+
 def available_output_path(stem: str, suffix="_MR.mp3"):
+    """Backward-compatible single-output allocator used by tests and callers."""
     suffix_path = Path(suffix)
     extension = suffix_path.suffix or ".mp3"
+    if extension.lower() != ".mp3":
+        raise ValueError("v1 final outputs must use MP3")
     base_suffix = suffix[:-len(extension)] if extension else suffix
-    candidate = OUTPUT_DIR / f"{stem}{base_suffix}{extension}"
-    counter = 2
-    while candidate.exists():
-        candidate = OUTPUT_DIR / f"{stem}{base_suffix}_{counter}{extension}"
+    counter = 1
+    while True:
+        candidate = _numbered_output_path(stem, base_suffix, counter)
+        if not candidate.exists():
+            return candidate
         counter += 1
-    return candidate
 
 
 def cleanup_job(job: ConversionJob, part_paths=()):
@@ -63,24 +102,55 @@ def preserve_job_log(job: ConversionJob):
     return destination
 
 
-def probe_audio(path: Path):
+def append_persistent_log(job, message):
+    destination = PROJECT_ROOT / "logs" / "jobs" / f"{job.job_id}.log"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%H:%M:%S")
+    with destination.open("a", encoding="utf-8") as handle:
+        handle.write(f"{stamp} {message}\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+
+def append_persistent_block(job, heading, text):
+    destination = PROJECT_ROOT / "logs" / "jobs" / f"{job.job_id}.log"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%H:%M:%S")
+    body = str(text or "").rstrip()
+    with destination.open("a", encoding="utf-8") as handle:
+        handle.write(f"{stamp} {heading}\n")
+        if body:
+            handle.write(body + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+def probe_audio(path: Path, timeout=60.0):
     command = [
         "ffprobe", "-v", "error", "-select_streams", "a:0",
-        "-show_entries", "stream=codec_name,sample_rate,channels,duration:format=duration",
+        "-show_entries", "stream=codec_name,sample_rate,channels,duration,bit_rate:format=duration,bit_rate",
         "-of", "json", str(path),
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ConversionError(f"ffprobe 시간 초과 ({timeout:.0f}초): {path}") from exc
     if result.returncode:
         raise ConversionError(f"ffprobe 실패: {result.stderr.strip()}")
     try:
         payload = json.loads(result.stdout)
         stream = payload["streams"][0]
-        duration = float(stream.get("duration") or payload.get("format", {}).get("duration") or 0)
+        format_info = payload.get("format", {})
+        duration = float(stream.get("duration") or format_info.get("duration") or 0)
+        bit_rate = int(stream.get("bit_rate") or format_info.get("bit_rate") or 0)
         return {
             "codec_name": stream.get("codec_name", ""),
             "sample_rate": int(stream.get("sample_rate") or 0),
             "channels": int(stream.get("channels") or 0),
             "duration": duration,
+            "bit_rate": bit_rate,
             "size": path.stat().st_size,
         }
     except (KeyError, IndexError, TypeError, ValueError, OSError) as exc:
@@ -97,6 +167,7 @@ def verify_mp3(path: Path, input_duration: float, tolerance=None):
         "size_positive": metadata["size"] > 0,
         "sample_rate": metadata["sample_rate"] == 44100,
         "channels": metadata["channels"] == 2,
+        "bit_rate": 300_000 <= metadata["bit_rate"] <= 340_000,
     }
     failed = [name for name, passed in checks.items() if not passed]
     if failed:
@@ -129,7 +200,30 @@ class JobConverter:
         with self._encoder_lock:
             process = self._encoder
         if process is not None and process.poll() is None:
-            process.terminate()
+            self._stop_encoder(process)
+
+    @staticmethod
+    def _stop_encoder(process, timeout=5.0):
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        deadline = time.monotonic() + timeout
+        while process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        group_alive = process.poll() is None
+        if not group_alive:
+            try:
+                os.killpg(process.pid, 0)
+                group_alive = True
+            except (ProcessLookupError, PermissionError):
+                pass
+        if group_alive:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        process.wait()
 
     def _overall(self, stage, phase):
         total = sum(STAGE_WEIGHTS.values())
@@ -149,7 +243,11 @@ class JobConverter:
         self.job.overall_percent = max(self.job.overall_percent, event["overall_percent"])
         self.job.progress_percent = self.job.overall_percent
         self.job.target_progress = self.job.overall_percent
-        self.job.stage_events.append(event)
+        if state in {"started", "completed", "failed", "cancelled"}:
+            self.job.stage_events.append(event)
+        mapped_state = STAGE_JOB_STATE.get(stage)
+        if mapped_state and state in {"started", "progress"}:
+            self.job.state = mapped_state.value
         if state == "started":
             self._active_stage = stage
         elif state == "completed":
@@ -160,9 +258,9 @@ class JobConverter:
             event["overall_percent"] = self._overall(stage, 0)
             self.job.overall_percent = max(self.job.overall_percent, event["overall_percent"])
             self.job.progress_percent = self.job.overall_percent
-        elif state == "failed":
+        elif state in {"failed", "cancelled"}:
             self._active_stage = None
-        self.job.save_state()
+        self.job.save_state(force=state != "progress")
         self.callbacks.stage(self._status_text(event), state == "completed")
         if hasattr(self.callbacks, "event"):
             self.callbacks.event(event)
@@ -197,11 +295,8 @@ class JobConverter:
             return
         if kind == "stage":
             mapping = {
-                "model_resolve": ConversionStage.MODEL_RESOLVE,
                 "model_load": ConversionStage.MODEL_LOAD,
-                "inference_plan": ConversionStage.INFERENCE_PLAN,
                 "audio_prepare": ConversionStage.AUDIO_PREPARE,
-                "ensemble_combine": ConversionStage.ENSEMBLE_COMBINE,
                 "mr_reconstruct": ConversionStage.MR_RECONSTRUCT,
                 "temp_wav_write": ConversionStage.TEMP_WAV_WRITE,
             }
@@ -258,38 +353,120 @@ class JobConverter:
             "-codec:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "2",
             "-progress", "pipe:1", "-nostats", "-f", "mp3", str(part),
         ]
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
         with self._encoder_lock:
             self._encoder = process
         last = -1
+        output_tail = deque(maxlen=100)
         try:
             assert process.stdout is not None
             for raw in process.stdout:
                 if self._cancel_requested.is_set():
-                    process.terminate()
+                    self._stop_encoder(process)
                     raise DemucsCancelled("사용자가 MP3 인코딩을 취소했습니다.")
-                key, _, value = raw.strip().partition("=")
-                if key in {"out_time_ms", "out_time_us"}:
-                    # ffmpeg currently reports microseconds under both historical keys.
-                    seconds = int(value or 0) / 1_000_000
+                line = raw.strip()
+                key, separator, value = line.partition("=")
+                if separator and key in {"out_time_ms", "out_time_us"}:
+                    try:
+                        # FFmpeg 4.x reports microseconds under both historical keys.
+                        seconds = int(value or 0) / 1_000_000
+                    except ValueError:
+                        output_tail.append(line)
+                        continue
                     local = min(100, int(seconds * 100 / max(input_duration, 0.001)))
                     combined = int(((item_index - 1) * 100 + local) / item_count)
                     if combined != last:
                         last = combined
-                        self.job.encode_progress = {"out_time_ms": int(seconds * 1000), "duration": input_duration, "percent": combined}
-                        self.emit(ConversionStage.MP3_ENCODE, "progress", combined, self.job.encode_progress, log=False)
-            stderr = process.stderr.read() if process.stderr else ""
-            if process.wait() != 0:
+                        self.job.encode_progress = {
+                            "out_time_ms": int(seconds * 1000),
+                            "duration": input_duration,
+                            "percent": combined,
+                        }
+                        self.emit(
+                            ConversionStage.MP3_ENCODE,
+                            "progress",
+                            combined,
+                            self.job.encode_progress,
+                            log=False,
+                        )
+                elif line and not line.startswith("progress="):
+                    output_tail.append(line)
+            returncode = process.wait()
+            if returncode != 0:
                 if self._cancel_requested.is_set():
                     raise DemucsCancelled("사용자가 MP3 인코딩을 취소했습니다.")
-                raise ConversionError(f"FFmpeg MP3 인코딩 실패: {stderr.strip()}")
+                details = "\n".join(output_tail)
+                raise ConversionError(
+                    f"FFmpeg MP3 인코딩 실패 (exit={returncode})"
+                    + (f": {details}" if details else "")
+                )
         finally:
+            if process.poll() is None:
+                self._stop_encoder(process)
             if process.stdout:
                 process.stdout.close()
-            if process.stderr:
-                process.stderr.close()
             with self._encoder_lock:
-                self._encoder = None
+                if self._encoder is process:
+                    self._encoder = None
+
+    @staticmethod
+    def _publish_one(part, final_path):
+        """Publish without overwrite; prefer atomic hard links, with a POSIX fallback."""
+        try:
+            os.link(part, final_path, follow_symlinks=False)
+            return "linked"
+        except OSError as exc:
+            unsupported = {errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.ENOSYS}
+            if exc.errno not in unsupported:
+                raise
+
+        # Some FUSE/network filesystems do not support hard links. Reserve the final
+        # name with O_EXCL, then replace only that placeholder. This fallback never
+        # overwrites a pre-existing user file.
+        fd = os.open(final_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        placeholder_inode = final_path.stat().st_ino
+        try:
+            os.replace(part, final_path)
+            return "moved"
+        except BaseException:
+            try:
+                if final_path.stat().st_ino == placeholder_inode:
+                    final_path.unlink()
+            except OSError:
+                pass
+            raise
+
+    def _publish_all(self, encoded):
+        """Expose all verified outputs and roll back this job's files on failure."""
+        published = []
+        owned_inodes = {}
+        modes = {}
+        try:
+            for part, final_path in encoded:
+                modes[part] = self._publish_one(part, final_path)
+                published.append(final_path)
+                owned_inodes[final_path] = final_path.stat().st_ino
+            for part, _ in encoded:
+                if modes[part] == "linked" and part.exists():
+                    part.unlink()
+                if part in self.part_paths:
+                    self.part_paths.remove(part)
+            return published
+        except BaseException:
+            for path in published:
+                try:
+                    if path.stat().st_ino == owned_inodes[path]:
+                        path.unlink()
+                except OSError:
+                    pass
+            raise
 
     def run(self):
         ensure_dirs()
@@ -298,8 +475,10 @@ class JobConverter:
         self.job.started_at = now_iso()
         result = None
         failure = None
+        job_dir_created = False
         try:
             self.job.job_dir.mkdir(parents=True, exist_ok=False)
+            job_dir_created = True
             self.job.demucs_output_dir.mkdir(parents=True)
             self.emit(ConversionStage.INPUT_VALIDATE, "started")
             if input_path.suffix.lower() not in {".mp3", ".wav", ".flac", ".m4a"}:
@@ -321,11 +500,12 @@ class JobConverter:
             if no_vocals is None:
                 raise ConversionError("현재 작업 폴더에서 no_vocals.wav를 찾지 못했습니다.")
 
-            outputs = [(no_vocals, available_output_path(input_path.stem))]
+            mr_path, vocals_path = available_output_paths(input_path.stem, self.job.save_vocals)
+            outputs = [(no_vocals, mr_path)]
             if self.job.save_vocals:
                 if vocals is None:
                     raise ConversionError("현재 작업 폴더에서 vocals.wav를 찾지 못했습니다.")
-                outputs.append((vocals, available_output_path(input_path.stem, "_VOCALS.mp3")))
+                outputs.append((vocals, vocals_path))
             encoded = []
             self.emit(ConversionStage.MP3_ENCODE, "started")
             for index, (source, final_path) in enumerate(outputs, 1):
@@ -343,68 +523,71 @@ class JobConverter:
             self.emit(ConversionStage.OUTPUT_VERIFY, "completed", 100)
 
             self.emit(ConversionStage.OUTPUT_PUBLISH, "started")
-            published = []
-            for part, final_path in encoded:
-                os.replace(part, final_path)
-                self.part_paths.remove(part)
-                published.append(final_path)
+            published = self._publish_all(encoded)
             self.job.output_file = str(published[0])
             self.job.last_verified_output = str(published[0])
             self.emit(ConversionStage.OUTPUT_PUBLISH, "completed", 100)
-            self.job.record(f"최종 저장: {published[0]}")
-            self.callbacks.log(f"최종 저장: {published[0]}")
+            for published_path in published:
+                self.job.record(f"최종 저장: {published_path}")
+                self.callbacks.log(f"최종 저장: {published_path}")
             self.job.state = JobState.COMPLETED.value
             result = {"mr_path": published[0], "vocals_path": published[1] if len(published) > 1 else None}
         except DemucsCancelled as exc:
             failure = exc
             self._failure_stage_code = self.job.current_stage_code
-            self._failure_stage_label = self.job.current_stage_label
+            self._failure_stage_label = self.job.current_stage_label or "작업 초기화"
             self.job.state = JobState.CANCELLED.value
             self.job.technical_error = str(exc)
+            if self._active_stage:
+                self.emit(self._active_stage, "cancelled", self.job.phase_percent)
         except BaseException as exc:
             failure = exc
             self._failure_stage_code = self.job.current_stage_code
-            self._failure_stage_label = self.job.current_stage_label
+            self._failure_stage_label = self.job.current_stage_label or "작업 초기화"
             self.job.state = JobState.FAILED.value
             details = "\n".join(self._technical)
             self.job.technical_error = f"{type(exc).__name__}: {exc}\n{details}".strip()
             if self._active_stage:
                 self.emit(self._active_stage, "failed", self.job.phase_percent)
         finally:
-            self.job.finished_at = now_iso()
-            try:
-                if self._active_stage:
-                    self.emit(self._active_stage, "completed", 100)
-                self.emit(ConversionStage.CLEANUP, "started")
-                self.job.save_state()
-                preserve_job_log(self.job)
-            except OSError as exc:
-                self.job.cleanup_failures.append(str(exc))
-            self.job.cleanup_failures.extend(cleanup_job(self.job, self.part_paths))
-            cleanup_ok = not self.job.cleanup_failures
-            message = "임시 파일 정리 완료" if cleanup_ok else "임시 파일 정리 실패"
-            persistent_log = PROJECT_ROOT / "logs" / "jobs" / f"{self.job.job_id}.log"
-            stamp = datetime.now().strftime("%H:%M:%S")
-            try:
-                with persistent_log.open("a", encoding="utf-8") as handle:
-                    handle.write(f"{stamp} {message}\n")
-            except OSError:
-                pass
-            self.callbacks.log(message)
-            if not cleanup_ok and failure is None:
-                failure = ConversionError("임시 파일 정리 실패: " + ", ".join(self.job.cleanup_failures))
-                self.job.state = JobState.FAILED.value
+            if job_dir_created:
+                try:
+                    self.emit(ConversionStage.CLEANUP, "started")
+                    self.job.record("임시 파일 정리 시작")
+                    preserve_job_log(self.job)
+                except OSError as exc:
+                    self.job.cleanup_failures.append(str(exc))
+                self.job.cleanup_failures.extend(cleanup_job(self.job, self.part_paths))
+                cleanup_ok = not self.job.cleanup_failures
+                message = "임시 파일 정리 완료" if cleanup_ok else "임시 파일 정리 실패"
+                try:
+                    append_persistent_log(self.job, message)
+                except OSError:
+                    pass
+                self.job.add_history(message)
+                self.callbacks.log(message)
+                if not cleanup_ok and failure is None:
+                    self.job.state = JobState.COMPLETED_WITH_WARNING.value
 
-            cleanup_event = stage_event(
-                ConversionStage.CLEANUP, "completed" if cleanup_ok else "failed",
-                100 if cleanup_ok else 0, 99 if failure else 100,
-            )
-            if hasattr(self.callbacks, "event"):
-                self.callbacks.event(cleanup_event)
-            self.callbacks.stage(cleanup_event["label"], cleanup_ok)
+                cleanup_event = stage_event(
+                    ConversionStage.CLEANUP, "completed" if cleanup_ok else "failed",
+                    100 if cleanup_ok else 0, 99 if failure else 100,
+                )
+                if hasattr(self.callbacks, "event"):
+                    self.callbacks.event(cleanup_event)
+                self.job.stage_events.append(cleanup_event)
+                self.callbacks.stage(cleanup_event["label"], cleanup_ok)
+            else:
+                # The UUID directory already existed, so this process does not own it.
+                cleanup_ok = True
+            self.job.finished_at = now_iso()
 
         if failure is not None:
             terminal = ConversionStage.CANCELLED if isinstance(failure, DemucsCancelled) else ConversionStage.FAILED
+            self.job.state = (
+                JobState.CANCELLED.value if terminal == ConversionStage.CANCELLED
+                else JobState.FAILED.value
+            )
             self.job.current_stage_code = terminal.value
             self.job.current_stage_label = self._failure_stage_label
             self.job.current_stage = self._failure_stage_label
@@ -412,26 +595,44 @@ class JobConverter:
                 self.job.current_stage_label = "MP3 출력 검증"
                 self.job.current_stage = "MP3 출력 검증"
             terminal_event = stage_event(
-                terminal, "completed" if terminal == ConversionStage.CANCELLED else "failed",
+                terminal, "cancelled" if terminal == ConversionStage.CANCELLED else "failed",
                 self.job.phase_percent, self.job.overall_percent,
                 {"failed_stage": self._failure_stage_code, "reason": str(failure)},
             )
             if hasattr(self.callbacks, "event"):
                 self.callbacks.event(terminal_event)
             self.callbacks.stage(terminal_event["label"], False)
-            self.callbacks.log("취소" if terminal == ConversionStage.CANCELLED else "실패")
+            terminal_message = "취소" if terminal == ConversionStage.CANCELLED else "실패"
+            self.job.add_history(terminal_message)
+            try:
+                append_persistent_log(self.job, f"실패 단계: {self.job.current_stage or '작업 초기화'}")
+                append_persistent_block(self.job, "기술 오류:", self.job.technical_error)
+                append_persistent_log(self.job, self.job.state)
+            except OSError:
+                pass
+            self.callbacks.log(terminal_message)
             raise failure
-        self.job.current_stage_code = ConversionStage.COMPLETED.value
-        self.job.current_stage_label = STAGE_LABELS[ConversionStage.COMPLETED]
+        warning = self.job.state == JobState.COMPLETED_WITH_WARNING.value
+        terminal_stage = ConversionStage.COMPLETED_WITH_WARNING if warning else ConversionStage.COMPLETED
+        if not warning:
+            self.job.state = JobState.COMPLETED.value
+        self.job.current_stage_code = terminal_stage.value
+        self.job.current_stage_label = STAGE_LABELS[terminal_stage]
         self.job.current_stage = self.job.current_stage_label
         self.job.phase_percent = 100
         self.job.overall_percent = 100
         self.job.progress_percent = 100
         self.job.target_progress = 100
         self.callbacks.stage(self.job.current_stage_label, True)
-        completed_event = stage_event(ConversionStage.COMPLETED, "completed", 100, 100)
+        completed_event = stage_event(terminal_stage, "completed", 100, 100)
         if hasattr(self.callbacks, "event"):
             self.callbacks.event(completed_event)
-        self.callbacks.log("변환 완료")
+        try:
+            append_persistent_log(self.job, self.job.state)
+        except OSError:
+            pass
+        final_message = "변환 완료 (정리 경고)" if warning else "변환 완료"
+        self.job.add_history(final_message)
+        self.callbacks.log(final_message)
         self.callbacks.progress(100)
         return result

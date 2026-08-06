@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 
@@ -51,6 +52,9 @@ class DemucsProcessRunner:
             "cpu",
         ]
         env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        env.pop("PYTHONHOME", None)
+        env["PYTHONNOUSERSITE"] = "1"
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["PYTHONUNBUFFERED"] = "1"
         process = subprocess.Popen(
@@ -65,7 +69,7 @@ class DemucsProcessRunner:
         with self._lock:
             self._process = process
 
-        raw_output = []
+        raw_output = deque(maxlen=100)
         try:
             assert process.stdout is not None
             for line in process.stdout:
@@ -83,7 +87,7 @@ class DemucsProcessRunner:
             if self._cancel_requested.is_set():
                 raise DemucsCancelled("사용자가 현재 변환을 취소했습니다.")
             if returncode != 0:
-                raise RuntimeError("Demucs 프로세스가 비정상 종료되었습니다.\n" + "\n".join(raw_output[-100:]))
+                raise RuntimeError("Demucs 프로세스가 비정상 종료되었습니다.\n" + "\n".join(raw_output))
             return shifts
         finally:
             if process.poll() is None:
@@ -122,3 +126,5 @@ class DemucsProcessRunner:
                 process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 pass
+        else:
+            process.wait()

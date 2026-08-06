@@ -1,19 +1,6 @@
 #!/usr/bin/env bash
-cd "$(dirname "$0")/.." || exit 1
+set -euo pipefail
 
-python3 -m venv venv
-source venv/bin/activate
-
-python3 -m pip install --upgrade pip setuptools wheel
-python3 -m pip install -r requirements.txt
-
-echo
-echo "==== 설치 완료 ===="
-echo
-echo "실행:"
-echo "cd ~/AR2MR_Converter"
-echo "source venv/bin/activate"
-echo "python3 main.py"
-echo
-echo "mp3/m4a 처리가 안 되면 아래도 설치하세요:"
-echo "sudo apt install -y ffmpeg"
+# v1은 CPU-only 제품이다. 일반 설치 경로도 CUDA 패키지를 끌어오지 않도록
+# 검증된 CPU 설치 스크립트 하나로 통일한다.
+exec bash "$(dirname "$0")/setup_cpu_venv.sh"

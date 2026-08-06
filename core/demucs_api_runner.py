@@ -26,7 +26,6 @@ def main():
 
         if torch.cuda.is_available() or torch.version.cuda is not None:
             emit("warning", message="CUDA 빌드가 감지되었지만 CPU 장치만 사용합니다.")
-        emit("stage", name="model_resolve")
         emit("stage", name="model_load")
         separator = Separator(
             model=args.model,
@@ -39,12 +38,9 @@ def main():
         )
         emit("model_loaded", model_count=len(getattr(separator.model, "models", [separator.model])))
         input_path = Path(args.input)
-        emit("stage", name="inference_plan")
         emit("stage", name="audio_prepare")
         origin, stems = separator.separate_audio_file(input_path)
         emit("separation_complete")
-        emit("stage", name="ensemble_combine")
-
         target = Path(args.output) / args.model / input_path.stem
         target.mkdir(parents=True, exist_ok=True)
         common = {"samplerate": separator.samplerate, "clip": "rescale", "bits_per_sample": 16}

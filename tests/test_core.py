@@ -1,13 +1,17 @@
+import errno
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
-from core.converter import ConversionError, JobConverter, available_output_path, verify_mp3
-from core.demucs_runner import DemucsCancelled
-from core.job import ConversionJob
+from core.converter import (
+    ConversionError, JobConverter, available_output_path, available_output_paths, verify_mp3,
+)
+from core.demucs_runner import DemucsCancelled, DemucsProcessRunner
+from core.job import ConversionJob, JobState
 from core.progress import ConversionStage, DemucsProgress
 from core.startup import cleanup_stale_jobs
 
@@ -79,6 +83,16 @@ class OutputTests(unittest.TestCase):
             with patch("core.converter.OUTPUT_DIR", root):
                 self.assertEqual(available_output_path("노래"), root / "노래_MR_3.mp3")
 
+
+    def test_mr_and_vocals_share_the_same_collision_number(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "노래_MR.mp3").touch()
+            with patch("core.converter.OUTPUT_DIR", root):
+                mr, vocals = available_output_paths("노래", True)
+            self.assertEqual(mr.name, "노래_MR_2.mp3")
+            self.assertEqual(vocals.name, "노래_VOCALS_2.mp3")
+
     def test_real_mp3_encoding_metadata_progress_and_vocals(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -93,6 +107,7 @@ class OutputTests(unittest.TestCase):
                 converter = JobConverter(job, callbacks)
                 converter.runner = FakeRunner()
                 result = converter.run()
+                persistent_log = (logs / "jobs" / f"{job.job_id}.log").read_text(encoding="utf-8")
             self.assertEqual(result["mr_path"].suffix, ".mp3")
             self.assertEqual(result["vocals_path"].suffix, ".mp3")
             for path in result.values():
@@ -106,15 +121,16 @@ class OutputTests(unittest.TestCase):
             self.assertEqual(encode, sorted(encode))
             self.assertFalse(any("%" in line for line in callbacks.logs))
             self.assertEqual(callbacks.logs.count("앙상블 모델 추론 완료 (1/1)"), 1)
+            self.assertIn("COMPLETED", persistent_log)
             self.assertFalse(list(output.glob(".*.part")))
             subprocess.run([
                 "ffmpeg", "-v", "error", "-i", str(result["mr_path"]), "-f", "null", "-"
             ], check=True)
             started = [e["stage"] for e in callbacks.events if e["state"] == "started"]
             expected = [
-                "INPUT_VALIDATE", "MEDIA_PROBE", "MODEL_RESOLVE", "MODEL_LOAD",
-                "INFERENCE_PLAN", "AUDIO_PREPARE", "VOCAL_INFERENCE",
-                "ENSEMBLE_COMBINE", "MR_RECONSTRUCT", "TEMP_WAV_WRITE",
+                "INPUT_VALIDATE", "MEDIA_PROBE", "MODEL_LOAD",
+                "AUDIO_PREPARE", "VOCAL_INFERENCE",
+                "MR_RECONSTRUCT", "TEMP_WAV_WRITE",
                 "MP3_ENCODE", "OUTPUT_VERIFY", "OUTPUT_PUBLISH", "CLEANUP",
             ]
             self.assertEqual(started, expected)
@@ -155,6 +171,10 @@ class OutputTests(unittest.TestCase):
                 self.assertFalse(list(output.glob(".*.part")))
                 self.assertFalse(any(jobs.iterdir()))
                 self.assertEqual(job.current_stage_label, "MP3 인코딩")
+                persistent_log = (root / "logs" / "jobs" / f"{job.job_id}.log").read_text(encoding="utf-8")
+                expected_terminal = "CANCELLED" if isinstance(error, DemucsCancelled) else "FAILED"
+                self.assertIn(expected_terminal, persistent_log)
+            self.assertIn("기술 오류:", persistent_log)
 
 
 class StartupCleanupTests(unittest.TestCase):
@@ -171,8 +191,199 @@ class StartupCleanupTests(unittest.TestCase):
             fake = output / ".anything.part"; fake.touch()
             with patch("core.startup.JOBS_DIR", jobs), patch("core.startup.OUTPUT_DIR", output):
                 self.assertEqual(cleanup_stale_jobs(), [])
-            self.assertFalse(stale.exists()); self.assertTrue(completed.exists())
+            self.assertFalse(stale.exists()); self.assertFalse(completed.exists())
             self.assertTrue(all(not part.exists() for part in parts)); self.assertTrue(fake.exists())
+
+    def test_cleanup_uuid_directory_without_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); jobs = root / "jobs"; output = root / "output"
+            jobs.mkdir(); output.mkdir()
+            orphan = jobs / ("d" * 32); orphan.mkdir(); (orphan / "random.bin").touch()
+            ordinary = jobs / "not-a-job"; ordinary.mkdir()
+            with patch("core.startup.JOBS_DIR", jobs), patch("core.startup.OUTPUT_DIR", output):
+                cleanup_stale_jobs()
+            self.assertFalse(orphan.exists())
+            self.assertTrue(ordinary.exists())
+
+
+class HardeningTests(unittest.TestCase):
+    def _paths(self, root):
+        jobs, output = root / "jobs", root / "output"
+        jobs.mkdir(); output.mkdir()
+        return jobs, output
+
+    def test_cancel_during_inference_does_not_complete_active_stage(self):
+        class CancelRunner:
+            def cancel(self): pass
+            def run(self, input_path, output_dir, quality_mode, callback):
+                callback({"type": "stage", "name": "model_load"})
+                callback({"type": "model_loaded", "model_count": 1})
+                callback({"type": "stage", "name": "audio_prepare"})
+                callback({"type": "progress", "event": {"audio_length": 100, "segment_offset": 20}})
+                raise DemucsCancelled("cancelled")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); jobs, output = self._paths(root)
+            source = root / "source.wav"; make_wav(source)
+            job = ConversionJob(str(source), 1, 1, "fast")
+            callbacks = Callbacks()
+            with patch("core.job.JOBS_DIR", jobs), patch("core.converter.OUTPUT_DIR", output), patch("core.converter.PROJECT_ROOT", root):
+                converter = JobConverter(job, callbacks); converter.runner = CancelRunner()
+                with self.assertRaises(DemucsCancelled): converter.run()
+            inference = [e for e in callbacks.events if e["stage"] == "VOCAL_INFERENCE"]
+            self.assertEqual(inference[-1]["state"], "cancelled")
+            self.assertNotEqual(job.last_completed_stage, "AI 보컬 추정")
+            self.assertEqual(job.state, JobState.CANCELLED.value)
+            terminal = [e for e in callbacks.events if e["stage"] == "CANCELLED"][-1]
+            self.assertEqual(terminal["state"], "cancelled")
+            self.assertTrue(any("취소" in entry for entry in job.history))
+            persistent_log = (root / "logs" / "jobs" / f"{job.job_id}.log").read_text(encoding="utf-8")
+            self.assertIn("CANCELLED", persistent_log)
+            self.assertIn("기술 오류:", persistent_log)
+            self.assertIn("cancelled", persistent_log)
+
+    def test_stage_to_job_state_mapping(self):
+        job = ConversionJob("/tmp/input.wav", 1, 1)
+        callbacks = Callbacks()
+        with tempfile.TemporaryDirectory() as directory, patch("core.job.JOBS_DIR", Path(directory)):
+            converter = JobConverter(job, callbacks)
+            expected = {
+                ConversionStage.INPUT_VALIDATE: JobState.PREPARING,
+                ConversionStage.MODEL_LOAD: JobState.LOADING_MODEL,
+                ConversionStage.VOCAL_INFERENCE: JobState.SEPARATING,
+                ConversionStage.MR_RECONSTRUCT: JobState.POSTPROCESSING,
+                ConversionStage.MP3_ENCODE: JobState.SAVING,
+                ConversionStage.CLEANUP: JobState.CLEANING,
+            }
+            for stage, state in expected.items():
+                converter.emit(stage, "started")
+                self.assertEqual(job.state, state.value)
+
+    def test_cleanup_failure_after_publish_is_warning_and_log_is_terminal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); jobs, output = self._paths(root)
+            source = root / "source.wav"; make_wav(source)
+            job = ConversionJob(str(source), 1, 1, "fast")
+            with patch("core.job.JOBS_DIR", jobs), patch("core.converter.OUTPUT_DIR", output), \
+                    patch("core.converter.PROJECT_ROOT", root), patch("core.converter.shutil.rmtree", side_effect=OSError("busy")):
+                converter = JobConverter(job, Callbacks()); converter.runner = FakeRunner()
+                result = converter.run()
+            self.assertEqual(job.state, JobState.COMPLETED_WITH_WARNING.value)
+            self.assertTrue(result["mr_path"].exists())
+            log = (root / "logs" / "jobs" / f"{job.job_id}.log").read_text(encoding="utf-8")
+            self.assertIn("임시 파일 정리 시작", log)
+            self.assertIn("임시 파일 정리 실패", log)
+            self.assertIn("최종 저장:", log)
+            self.assertIn("COMPLETED_WITH_WARNING", log)
+            self.assertTrue(any("임시 파일 정리 실패" in entry for entry in job.history))
+            self.assertTrue(any("변환 완료 (정리 경고)" in entry for entry in job.history))
+
+    def test_second_publish_failure_rolls_back_first_without_touching_existing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); jobs, output = self._paths(root)
+            source = root / "source.wav"; make_wav(source)
+            existing = output / "keep.mp3"; existing.write_bytes(b"keep")
+            job = ConversionJob(str(source), 1, 1, "fast", True)
+            real_link = os.link
+            calls = 0
+            def fail_second(source_path, destination, **kwargs):
+                nonlocal calls
+                if str(destination).endswith(".mp3"):
+                    calls += 1
+                    if calls == 2:
+                        raise OSError("second publish failed")
+                return real_link(source_path, destination, **kwargs)
+            with patch("core.job.JOBS_DIR", jobs), patch("core.converter.OUTPUT_DIR", output), \
+                    patch("core.converter.PROJECT_ROOT", root), patch("core.converter.os.link", side_effect=fail_second):
+                converter = JobConverter(job, Callbacks()); converter.runner = FakeRunner()
+                with self.assertRaises(OSError): converter.run()
+            self.assertEqual(existing.read_bytes(), b"keep")
+            self.assertFalse((output / "source_MR.mp3").exists())
+            self.assertFalse((output / "source_VOCALS.mp3").exists())
+
+
+
+    def test_publish_falls_back_when_hardlinks_are_unsupported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            part = root / ".song.mp3.part"
+            final = root / "song.mp3"
+            part.write_bytes(b"complete-mp3")
+            job = ConversionJob("/tmp/source.wav", 1, 1)
+            converter = JobConverter(job, Callbacks())
+            converter.part_paths.append(part)
+            with patch("core.converter.os.link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+                result = converter._publish_all([(part, final)])
+            self.assertEqual(result, [final])
+            self.assertEqual(final.read_bytes(), b"complete-mp3")
+            self.assertFalse(part.exists())
+
+    def test_preexisting_job_directory_is_not_modified_or_deleted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); jobs, output = self._paths(root)
+            source = root / "source.wav"; make_wav(source)
+            job = ConversionJob(str(source), 1, 1, "fast")
+            owned_elsewhere = jobs / job.job_id
+            owned_elsewhere.mkdir()
+            marker = owned_elsewhere / "do-not-touch.txt"
+            marker.write_text("keep", encoding="utf-8")
+            with patch("core.job.JOBS_DIR", jobs), patch("core.converter.OUTPUT_DIR", output), \
+                    patch("core.converter.PROJECT_ROOT", root):
+                converter = JobConverter(job, Callbacks())
+                with self.assertRaises(FileExistsError):
+                    converter.run()
+            self.assertTrue(owned_elsewhere.exists())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(sorted(p.name for p in owned_elsewhere.iterdir()), ["do-not-touch.txt"])
+
+
+    def test_demucs_child_environment_isolated_from_ros_pythonpath(self):
+        process = MagicMock(stdout=[])
+        process.wait.return_value = 0
+        process.poll.return_value = 0
+        runner = DemucsProcessRunner()
+        with patch.dict(os.environ, {"PYTHONPATH": "/opt/ros/fake", "PYTHONHOME": "/tmp/fake"}, clear=False), \
+                patch("core.demucs_runner.subprocess.Popen", return_value=process) as popen:
+            runner.run(Path("/tmp/input.wav"), Path("/tmp/out"), "fast", lambda event: None)
+        env = popen.call_args.kwargs["env"]
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertNotIn("PYTHONHOME", env)
+        self.assertEqual(env["PYTHONNOUSERSITE"], "1")
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
+
+    def test_encoder_exception_stops_live_process(self):
+        class BrokenStdout:
+            def __iter__(self):
+                raise RuntimeError("reader failed")
+            def close(self): pass
+        process = MagicMock(pid=1234, stdout=BrokenStdout())
+        process.poll.return_value = None
+        job = ConversionJob("/tmp/source.wav", 1, 1)
+        converter = JobConverter(job, Callbacks())
+        with patch("core.converter.subprocess.Popen", return_value=process), \
+                patch.object(converter, "_stop_encoder") as stop:
+            with self.assertRaises(RuntimeError):
+                converter._encode_mp3(Path("/tmp/source.wav"), Path("/tmp/out.part"), 10, 1, 1)
+        stop.assert_called_once_with(process)
+
+    def test_progress_state_save_is_throttled_and_events_are_bounded(self):
+        job = ConversionJob("/tmp/input.wav", 1, 1)
+        with tempfile.TemporaryDirectory() as directory, patch("core.job.JOBS_DIR", Path(directory)):
+            converter = JobConverter(job, Callbacks())
+            with patch.object(job, "save_state", wraps=job.save_state) as save:
+                converter.emit(ConversionStage.VOCAL_INFERENCE, "started")
+                for value in range(100): converter.emit(ConversionStage.VOCAL_INFERENCE, "progress", value)
+            forced = [call.kwargs.get("force") for call in save.call_args_list]
+            self.assertEqual(forced.count(True), 1)
+            self.assertEqual(len(job.stage_events), 1)
+
+    def test_ffmpeg_stop_uses_term_then_kill_and_wait(self):
+        process = MagicMock(pid=4321)
+        process.poll.return_value = None
+        with patch("core.converter.os.killpg") as killpg, \
+                patch("core.converter.time.monotonic", side_effect=[0.0, 6.0]):
+            JobConverter._stop_encoder(process, timeout=5.0)
+        self.assertEqual(killpg.call_args_list, [call(4321, 15), call(4321, 9)])
+        process.wait.assert_called_once_with()
 
 
 if __name__ == "__main__":

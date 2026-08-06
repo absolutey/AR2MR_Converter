@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 
-from PyQt5.QtCore import QTimer, Qt, QUrl
+from PyQt5.QtCore import QTimer, Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QCheckBox, QDialog,
@@ -13,7 +13,43 @@ from PyQt5.QtWidgets import (
 from core.paths import OUTPUT_DIR, PROJECT_ROOT, ensure_dirs
 from core.startup import cleanup_stale_jobs
 from core.progress import ConversionStage, STAGE_LABELS
+from core.version import __version__
 from worker.convert_worker import SequentialJobManager
+
+SUPPORTED_AUDIO_SUFFIXES = {".mp3", ".wav", ".flac", ".m4a"}
+ITEM_STATE_ROLE = Qt.UserRole + 1
+
+
+class AudioFileList(QListWidget):
+    files_dropped = pyqtSignal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+            if paths:
+                self.files_dropped.emit(paths)
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
 
 
 def duration_text(seconds):
@@ -139,7 +175,7 @@ class MainWindow(QWidget):
         self.progress_timer = QTimer(self)
         self.progress_timer.setInterval(35)
         self.progress_timer.timeout.connect(self._tick_progress)
-        self.setWindowTitle("AR2MR Converter")
+        self.setWindowTitle(f"AR2MR Converter {__version__}")
         self.setMinimumSize(820, 720)
         self._build_ui()
         self._connect_manager()
@@ -156,12 +192,13 @@ class MainWindow(QWidget):
         title = QLabel("AR2MR Converter")
         title.setStyleSheet("font-size: 26px; font-weight: bold;")
         root.addWidget(title)
-        root.addWidget(QLabel("여러 AR 음원을 화면 목록 순서대로 하나씩 변환합니다."))
+        root.addWidget(QLabel(
+            "MP3·WAV·FLAC·M4A 파일을 추가하거나 아래 목록으로 드래그하세요. 목록 순서대로 하나씩 변환합니다."
+        ))
 
-        self.job_list = QListWidget()
-        self.job_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.job_list.setDragDropMode(QAbstractItemView.InternalMove)
-        self.job_list.setDefaultDropAction(Qt.MoveAction)
+        self.job_list = AudioFileList()
+        self.job_list.files_dropped.connect(self.add_files)
+        self.job_list.model().rowsMoved.connect(lambda *_: self._refresh_item_labels())
         root.addWidget(self.job_list)
         queue_buttons = QHBoxLayout()
         for label, slot in [
@@ -179,8 +216,10 @@ class MainWindow(QWidget):
         quality_box = QGroupBox("품질 모드")
         quality_layout = QHBoxLayout(quality_box)
         self.quality_group = QButtonGroup(self)
-        self.fast_radio, self.normal_radio, self.high_radio = (QRadioButton(x) for x in ("빠름", "기본", "고품질"))
-        self.high_radio.setChecked(True)
+        self.fast_radio, self.normal_radio, self.high_radio = (
+            QRadioButton(x) for x in ("빠름", "기본 · 권장", "고품질")
+        )
+        self.normal_radio.setChecked(True)
         for radio in (self.fast_radio, self.normal_radio, self.high_radio):
             self.quality_group.addButton(radio)
             quality_layout.addWidget(radio)
@@ -199,7 +238,7 @@ class MainWindow(QWidget):
         controls.addWidget(self.cancel_button)
         root.addLayout(controls)
 
-        self.overall_label = QLabel("전체 작업: 0/0")
+        self.overall_label = QLabel("전체 작업 완료도: 0/0")
         self.current_label = QLabel("현재 파일: 없음")
         self.status_label = QLabel("상태: 대기 중")
         root.addWidget(self.overall_label)
@@ -240,14 +279,31 @@ class MainWindow(QWidget):
             self, "AR 음원 파일 선택", str(Path.home()),
             "Audio Files (*.mp3 *.wav *.flac *.m4a);;All Files (*)",
         )
-        existing = {str(Path(self.job_list.item(i).data(Qt.UserRole)).resolve()) for i in range(self.job_list.count())}
+        self.add_files(paths)
+
+    def add_files(self, paths):
+        existing = {
+            str(Path(self.job_list.item(i).data(Qt.UserRole)).resolve())
+            for i in range(self.job_list.count())
+        }
+        invalid = 0
         for path in paths:
-            resolved = str(Path(path).resolve())
-            if resolved not in existing:
-                self.job_list.addItem(Path(resolved).name)
-                self.job_list.item(self.job_list.count() - 1).setData(Qt.UserRole, resolved)
-                self.job_list.item(self.job_list.count() - 1).setToolTip(resolved)
-                existing.add(resolved)
+            candidate = Path(path).expanduser()
+            if not candidate.is_file() or candidate.suffix.lower() not in SUPPORTED_AUDIO_SUFFIXES:
+                invalid += 1
+                continue
+            resolved = str(candidate.resolve())
+            if resolved in existing:
+                continue
+            self.job_list.addItem("")
+            item = self.job_list.item(self.job_list.count() - 1)
+            item.setData(Qt.UserRole, resolved)
+            item.setData(ITEM_STATE_ROLE, "QUEUED")
+            item.setToolTip(resolved)
+            existing.add(resolved)
+        self._refresh_item_labels()
+        if invalid:
+            self.log(f"지원하지 않는 파일 또는 폴더 {invalid}개를 제외했습니다.")
 
     def move_up(self):
         rows = sorted({index.row() for index in self.job_list.selectedIndexes()})
@@ -256,6 +312,7 @@ class MainWindow(QWidget):
                 item = self.job_list.takeItem(row)
                 self.job_list.insertItem(row - 1, item)
                 item.setSelected(True)
+        self._refresh_item_labels()
 
     def move_down(self):
         rows = sorted({index.row() for index in self.job_list.selectedIndexes()}, reverse=True)
@@ -264,10 +321,12 @@ class MainWindow(QWidget):
                 item = self.job_list.takeItem(row)
                 self.job_list.insertItem(row + 1, item)
                 item.setSelected(True)
+        self._refresh_item_labels()
 
     def remove_selected(self):
         for row in sorted({index.row() for index in self.job_list.selectedIndexes()}, reverse=True):
             self.job_list.takeItem(row)
+        self._refresh_item_labels()
 
     def clear_list(self):
         self.job_list.clear()
@@ -308,7 +367,7 @@ class MainWindow(QWidget):
         self.progress_bar.setValue(0)
         self.target_progress = 0
         self.progress_target = 0
-        self.overall_label.setText(f"전체 작업: {job.queue_index}/{job.queue_count}")
+        self.overall_label.setText(f"전체 작업 완료도: {job.queue_index}/{job.queue_count}")
         self.current_label.setText(f"현재 파일: {Path(job.input_file).name}")
         self.status_label.setText("상태: 변환 진행 중")
         self._set_item_state(job.queue_index - 1, "PREPARING")
@@ -320,8 +379,17 @@ class MainWindow(QWidget):
     def _set_item_state(self, index, state):
         if 0 <= index < self.job_list.count():
             item = self.job_list.item(index)
+            item.setData(ITEM_STATE_ROLE, state)
+            self._refresh_item_labels()
+
+    def _refresh_item_labels(self):
+        for index in range(self.job_list.count()):
+            item = self.job_list.item(index)
             path = item.data(Qt.UserRole)
-            item.setText(f"[{state}] {Path(path).name}")
+            if not path:
+                continue
+            state = item.data(ITEM_STATE_ROLE) or "QUEUED"
+            item.setText(f"{index + 1}. [{state}] {Path(path).name}")
 
     def on_job_stage(self, job, text):
         self.stage_label.setText(text)
@@ -348,9 +416,8 @@ class MainWindow(QWidget):
     def _render_checklist(self):
         stages = [
             ConversionStage.INPUT_VALIDATE, ConversionStage.MEDIA_PROBE,
-            ConversionStage.AUDIO_PREPARE, ConversionStage.MODEL_RESOLVE,
-            ConversionStage.MODEL_LOAD, ConversionStage.INFERENCE_PLAN,
-            ConversionStage.VOCAL_INFERENCE, ConversionStage.ENSEMBLE_COMBINE,
+            ConversionStage.MODEL_LOAD, ConversionStage.AUDIO_PREPARE,
+            ConversionStage.VOCAL_INFERENCE,
             ConversionStage.MR_RECONSTRUCT, ConversionStage.TEMP_WAV_WRITE,
             ConversionStage.MP3_ENCODE, ConversionStage.OUTPUT_VERIFY,
             ConversionStage.OUTPUT_PUBLISH, ConversionStage.CLEANUP,
@@ -383,7 +450,7 @@ class MainWindow(QWidget):
                 self._on_success_progress_reached_100()
 
     def on_job_succeeded(self, job, result):
-        self._set_item_state(job.queue_index - 1, "COMPLETED")
+        self._set_item_state(job.queue_index - 1, job.state)
         job.target_progress = 100
         self.target_progress = 100
         self.progress_target = 100
@@ -443,6 +510,7 @@ class MainWindow(QWidget):
         report = (
             "전체 변환 종료\n\n"
             f"총 파일: {summary['total']}\n성공: {len(summary['success'])}\n"
+            f"경고 완료: {len(summary.get('warning', []))}\n"
             f"실패: {len(summary['failed'])}\n취소: {len(summary['cancelled'])}\n"
             f"총 실행시간: {duration_text(summary['elapsed'])}"
         )

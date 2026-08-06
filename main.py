@@ -25,9 +25,11 @@ def main():
     window.show()
 
     def handle_sigint(signum, frame):
-        print("\n[INFO] Ctrl+C 감지: AR2MR Converter를 종료합니다.")
-        window.close()
-        app.quit()
+        print("\n[INFO] Ctrl+C 감지: AR2MR Converter 종료를 요청합니다.")
+        # closeEvent가 취소·자식 프로세스 정리를 책임진다. 거부된 close를
+        # app.quit()로 우회하면 Demucs/FFmpeg가 남을 수 있으므로 강제 종료하지 않는다.
+        if window.close():
+            app.quit()
 
     signal.signal(signal.SIGINT, handle_sigint)
 

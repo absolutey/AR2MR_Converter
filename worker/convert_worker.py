@@ -5,7 +5,7 @@ from PyQt5.QtCore import QObject, QThread, pyqtSignal
 
 from core.converter import JobConverter
 from core.demucs_runner import DemucsCancelled
-from core.job import ConversionJob
+from core.job import ConversionJob, JobState
 
 
 class _Callbacks:
@@ -74,7 +74,7 @@ class SequentialJobManager(QObject):
         self.current_position = -1
         self.worker = None
         self.started_monotonic = None
-        self.results = {"success": [], "failed": [], "cancelled": []}
+        self.results = {"success": [], "warning": [], "failed": [], "cancelled": []}
         self.closing = False
         self.awaiting_success_display = False
 
@@ -92,7 +92,7 @@ class SequentialJobManager(QObject):
             ConversionJob(str(path), index + 1, len(snapshot), quality_mode, save_vocals)
             for index, path in enumerate(snapshot)
         ]
-        self.results = {"success": [], "failed": [], "cancelled": []}
+        self.results = {"success": [], "warning": [], "failed": [], "cancelled": []}
         self.current_position = -1
         self.started_monotonic = time.monotonic()
         self.closing = False
@@ -122,9 +122,19 @@ class SequentialJobManager(QObject):
         worker.succeeded.connect(self._succeeded)
         worker.failed.connect(self._failed)
         worker.cancelled.connect(self._cancelled)
-        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._worker_finished)
         self.worker = worker
         worker.start()
+
+
+    def _worker_finished(self, worker=None):
+        """Drop stale QThread references in the manager's thread before deletion."""
+        worker = worker or self.sender()
+        if worker is None:
+            return
+        if self.worker is worker:
+            self.worker = None
+        worker.deleteLater()
 
     def _advance(self):
         if self.current_position + 1 < len(self.jobs):
@@ -132,7 +142,8 @@ class SequentialJobManager(QObject):
         self._start_next()
 
     def _succeeded(self, job, result):
-        self.results["success"].append(job)
+        bucket = "warning" if job.state == JobState.COMPLETED_WITH_WARNING.value else "success"
+        self.results[bucket].append(job)
         job.target_progress = 100
         self.awaiting_success_display = True
         self.job_succeeded.emit(job, result)
@@ -161,7 +172,15 @@ class SequentialJobManager(QObject):
 
     def shutdown(self, timeout_ms=8000):
         self.closing = True
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.request_cancel()
-            return self.worker.wait(timeout_ms)
+        worker = self.worker
+        if worker is None:
+            return True
+        try:
+            running = worker.isRunning()
+        except RuntimeError:
+            self.worker = None
+            return True
+        if running:
+            worker.request_cancel()
+            return worker.wait(timeout_ms)
         return True

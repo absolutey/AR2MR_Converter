@@ -1,4 +1,3 @@
-import json
 import re
 import shutil
 from pathlib import Path
@@ -19,15 +18,7 @@ def cleanup_stale_jobs(log=lambda message: None, event=lambda value: None):
     for directory in JOBS_DIR.iterdir():
         if not directory.is_dir() or not JOB_ID.fullmatch(directory.name):
             continue
-        state_path = directory / "job_state.json"
-        if not state_path.is_file():
-            continue
-        try:
-            state = json.loads(state_path.read_text(encoding="utf-8")).get("state")
-        except (OSError, ValueError):
-            state = None
-        if state != "COMPLETED":
-            stale_dirs.append(directory)
+        stale_dirs.append(directory)
 
     stale_parts = [
         path for path in OUTPUT_DIR.iterdir()

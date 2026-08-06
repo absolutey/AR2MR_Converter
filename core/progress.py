@@ -8,11 +8,8 @@ class ConversionStage(str, Enum):
     INPUT_VALIDATE = "INPUT_VALIDATE"
     MEDIA_PROBE = "MEDIA_PROBE"
     AUDIO_PREPARE = "AUDIO_PREPARE"
-    MODEL_RESOLVE = "MODEL_RESOLVE"
     MODEL_LOAD = "MODEL_LOAD"
-    INFERENCE_PLAN = "INFERENCE_PLAN"
     VOCAL_INFERENCE = "VOCAL_INFERENCE"
-    ENSEMBLE_COMBINE = "ENSEMBLE_COMBINE"
     MR_RECONSTRUCT = "MR_RECONSTRUCT"
     TEMP_WAV_WRITE = "TEMP_WAV_WRITE"
     MP3_ENCODE = "MP3_ENCODE"
@@ -20,6 +17,7 @@ class ConversionStage(str, Enum):
     OUTPUT_PUBLISH = "OUTPUT_PUBLISH"
     CLEANUP = "CLEANUP"
     COMPLETED = "COMPLETED"
+    COMPLETED_WITH_WARNING = "COMPLETED_WITH_WARNING"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
 
@@ -29,11 +27,8 @@ STAGE_LABELS = {
     ConversionStage.INPUT_VALIDATE: "입력 파일 검사",
     ConversionStage.MEDIA_PROBE: "음원 정보 분석",
     ConversionStage.AUDIO_PREPARE: "오디오 디코딩·모델 입력 준비",
-    ConversionStage.MODEL_RESOLVE: "AI 모델 확인",
-    ConversionStage.MODEL_LOAD: "AI 모델 로드",
-    ConversionStage.INFERENCE_PLAN: "AI 추론 계획 준비",
+    ConversionStage.MODEL_LOAD: "AI 모델 확인 및 로드",
     ConversionStage.VOCAL_INFERENCE: "AI 보컬 추정",
-    ConversionStage.ENSEMBLE_COMBINE: "앙상블 결과 결합",
     ConversionStage.MR_RECONSTRUCT: "MR 파형 재구성",
     ConversionStage.TEMP_WAV_WRITE: "임시 WAV 기록",
     ConversionStage.MP3_ENCODE: "MP3 인코딩",
@@ -41,6 +36,7 @@ STAGE_LABELS = {
     ConversionStage.OUTPUT_PUBLISH: "최종 저장",
     ConversionStage.CLEANUP: "임시 파일 정리",
     ConversionStage.COMPLETED: "변환 완료",
+    ConversionStage.COMPLETED_WITH_WARNING: "변환 완료 (정리 경고)",
     ConversionStage.FAILED: "변환 실패",
     ConversionStage.CANCELLED: "변환 취소",
 }
@@ -50,11 +46,8 @@ STAGE_WEIGHTS = {
     ConversionStage.INPUT_VALIDATE: 1,
     ConversionStage.MEDIA_PROBE: 2,
     ConversionStage.AUDIO_PREPARE: 4,
-    ConversionStage.MODEL_RESOLVE: 1,
-    ConversionStage.MODEL_LOAD: 5,
-    ConversionStage.INFERENCE_PLAN: 1,
-    ConversionStage.VOCAL_INFERENCE: 68,
-    ConversionStage.ENSEMBLE_COMBINE: 3,
+    ConversionStage.MODEL_LOAD: 7,
+    ConversionStage.VOCAL_INFERENCE: 72,
     ConversionStage.MR_RECONSTRUCT: 3,
     ConversionStage.TEMP_WAV_WRITE: 2,
     ConversionStage.MP3_ENCODE: 7,
