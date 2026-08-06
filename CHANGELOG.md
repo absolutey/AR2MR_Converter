@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 - 2026-08-05
+## 1.0.0 - 2026-08-07
 
 - CPU-only HTDemucs 직렬 변환 릴리스.
 - 320 kbps MP3 MR 및 선택적 VOCALS 출력과 검증을 지원합니다.
